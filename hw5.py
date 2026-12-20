@@ -49,8 +49,11 @@ WORKERS = 16        # questions answered at the same time
 # The analyst's first instructions. You may change them, but remember: we
 # grade on another desk, so do not write this desk's house style here.
 INITIAL_INSTRUCTIONS = (
-    "You are an analyst at an equity research desk. You answer questions "
-    "about a company's annual report. Use the table and the text."
+    "You are an analyst at an equity research desk. Answer questions about "
+    "annual-report tables using only the table and notes. First identify the "
+    "row label and year columns, then apply the desk's convention for the "
+    "question type. Preserve the table's units and sign; parentheses are "
+    "negative. Use full precision and never round early."
 )
 
 # The reply format is added after the instructions on every call.
@@ -59,46 +62,146 @@ Reply with JSON only: {"answer": <a number>}
 Give amounts in the units of the table (no $ or commas) and percentages as a
 number (12.5 means 12.5%). Do not round to fewer than 4 decimals."""
 
+FORMULA_FORMAT = """
+Reply with JSON only: {"formula": "<arithmetic expression>"}
+The expression may use numbers, + - * / ** ( ), round() and abs(). Read values
+from the table exactly, apply the instructions, and do not round early. If the
+question asks for a direct amount, the formula may be just that amount."""
+
+
+def _question_kind(question: str) -> str:
+    """A rough label used only to show the optimizer a balanced mix."""
+    q = question.lower()
+    if q.startswith("how did") and " as a share of " in q:
+        return "share"
+    if q.startswith("by how much"):
+        return "by how much"
+    if q.startswith("what was the average"):
+        return "average"
+    if q.startswith("what was the ratio"):
+        return "ratio"
+    if q.startswith("what was the growth"):
+        return "growth"
+    if q.startswith("what was the change"):
+        return "change"
+    return "other"
+
+
+def _balanced_mistakes(rows: list[dict], limit: int = 10) -> list[dict]:
+    """Pick wrong rows across question kinds, not ten of the same kind."""
+    wrong = [r for r in rows if not r.get("correct")]
+    by_kind: dict[str, list[dict]] = {}
+    for row in wrong:
+        by_kind.setdefault(_question_kind(row["question"]), []).append(row)
+    picked: list[dict] = []
+    kinds = sorted(by_kind)
+    while len(picked) < min(limit, len(wrong)) and kinds:
+        for kind in list(kinds):
+            if by_kind[kind]:
+                picked.append(by_kind[kind].pop(0))
+                if len(picked) >= min(limit, len(wrong)):
+                    break
+            else:
+                kinds.remove(kind)
+    return picked
+
+
+def _clean_instructions(text: str, fallback: str) -> str:
+    """Keep the optimizer's reply usable even if it adds chatter."""
+    text = text.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```[a-zA-Z]*\n|\n```$", "", text).strip()
+    data = parse_json(text)
+    for key in ("instructions", "system", "prompt"):
+        if isinstance(data.get(key), str) and data[key].strip():
+            text = data[key].strip()
+            break
+    return text if len(text) > 30 else fallback
+
 
 def answer(llm: Any, instructions: str, item: dict) -> float | None:
-    """Answer ONE question with the given instructions; return a number.
-
-    ``item`` has "id", "report" (the table and the text) and "question".
-    This simple version makes one call. You may change it, e.g. ask for a
-    formula and compute it with calc(formula), the provided calculator.
-    """
-    reply = ask(llm, instructions + "\n" + ANSWER_FORMAT,
-                item["report"] + "\n\nQUESTION: " + item["question"])
+    """Answer one question; prefer an exact formula, with a direct fallback."""
+    user = item["report"] + "\n\nQUESTION: " + item["question"]
+    reply = ask(llm, instructions + "\n" + FORMULA_FORMAT, user)
+    formula = parse_json(reply).get("formula")
+    value = calc(formula) if isinstance(formula, str) else None
+    if value is not None:
+        return value
+    reply = ask(llm, instructions + "\n" + ANSWER_FORMAT, user)
     return to_float(parse_json(reply).get("answer"))
 
 
 def improve(llm: Any, llm_creative: Any, learn: list[dict], check: list[dict],
             max_rounds: int = MAX_ROUNDS) -> tuple[str, list[dict]]:
-    """Your self-improving loop. Return (best instructions, history).
+    """Hill-climbing loop: learn general desk rules from balanced mistakes."""
+    best = INITIAL_INSTRUCTIONS
+    best_check, _ = score(llm, best, check)
+    learn_acc, learn_rows = score(llm, best, learn)
+    history: list[dict] = [{
+        "round": 0, "learn_score": learn_acc, "check_score": best_check,
+        "kept": True, "instructions": best,
+    }]
+    margin = 0.75
+    stale_rounds = 0
 
-    ``learn`` and ``check`` are lists of answered questions: each item has
-    "id", "report", "question" and "answer" (the desk's correct number).
+    for round_no in range(1, max_rounds + 1):
+        if llm.calls() > 1250:
+            break
+        wrong = [r for r in learn_rows if not r["correct"]]
+        if not wrong:
+            break
+        shown = _balanced_mistakes(learn_rows, limit=10)
+        mistake_block = "\n\n".join(mistake_text(r) for r in shown)
+        counts: dict[str, int] = {}
+        for row in wrong:
+            kind = _question_kind(row["question"])
+            counts[kind] = counts.get(kind, 0) + 1
+        count_text = ", ".join(f"{k}: {v}" for k, v in sorted(counts.items()))
+        optimizer_system = (
+            "You rewrite instructions for another LLM analyst. Infer general, "
+            "reusable calculation rules from the examples. Do not memorize "
+            "company names, rows, years, or this desk's name. Do not invent "
+            "rounding rules. Keep the output under 220 words."
+        )
+        optimizer_user = f"""
+Current instructions:
+{best}
 
-    Useful helpers (provided below):
-        score(llm, instructions, items)  -> (accuracy %, rows), one row per
-            question: "id", "question", "report", "model_answer",
-            "correct_answer", "correct" (1 or 0)
-        mistake_text(row)  -> one wrong row as text for the optimizer
-        ask(llm, system, user)  -> the model's reply as text
+Current check accuracy: {best_check:.2f}. Wrong answers on learn by kind: {count_text}.
 
-    Suggested steps (Tutorial 11, Part 3):
-        1. score INITIAL_INSTRUCTIONS on learn and on check
-        2. show some mistakes to llm_creative (your optimizer prompt) and
-           ask for better instructions
-        3. score the new instructions on check; keep them only if better
-        4. repeat up to max_rounds times
+Here are balanced mistakes. For each one, infer which general formula or sign convention would produce the correct answer from the table.
 
-    history: one dictionary per round, e.g.
-        {"round": 1, "check_score": 71.0, "kept": True, "instructions": "..."}
-    """
-    ### YOUR CODE HERE
-    history: list[dict] = []
-    return INITIAL_INSTRUCTIONS, history
+{mistake_block}
+
+Rewrite the instructions for ALL six question kinds: change, growth, share, by how much, average, ratio. State the formula pattern for each kind, how to treat percentages, negative bases, parentheses, and units. Say that ratios are unitless numbers, growth/change/share conventions must follow the learned examples, and arithmetic must use full precision. Return only the new instructions text.
+""".strip()
+        candidate = _clean_instructions(
+            ask(llm_creative, optimizer_system, optimizer_user), best)
+        candidate_check, _ = score(llm, candidate, check)
+        kept = candidate_check > best_check + margin
+        history.append({
+            "round": round_no,
+            "learn_score": learn_acc,
+            "check_score": candidate_check,
+            "kept": kept,
+            "candidate_of": best_check,
+            "instructions": candidate,
+        })
+        if kept:
+            best, best_check = candidate, candidate_check
+            stale_rounds = 0
+            learn_acc, learn_rows = score(llm, best, learn)
+        else:
+            stale_rounds += 1
+            learn_acc, learn_rows = score(llm, best, learn)
+        if stale_rounds >= 2:
+            break
+
+    history.append({
+        "round": "final", "learn_score": learn_acc, "check_score": best_check,
+        "kept": True, "instructions": best,
+    })
+    return best, history
 
 
 # Everything below is provided. No edits are needed.
