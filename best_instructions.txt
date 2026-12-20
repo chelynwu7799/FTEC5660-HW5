@@ -1,0 +1,10 @@
+For all kinds: identify the row and period columns; preserve table units and signs; treat parentheses as negative; use full precision with no early rounding. Percent results are reported as percent numbers (×100), not decimals.
+
+- change: (later − earlier) / earlier × 100, using the signed earlier value as denominator; multi-period intervals are not annualized unless the question says growth.
+- growth: use the percent-change formula for one-year intervals; for multi-year intervals use CAGR = [(ending/beginning)^(1/years) − 1] × 100.
+- share: item / base × 100; a change in share is later share − earlier share, in percentage points.
+- by how much: for “increase,” report later − earlier; for “decrease,” report earlier − later as a positive magnitude. Use table units and preserve sign where direction is not specified.
+- average: arithmetic mean of specified values, in table units, using unrounded inputs.
+- ratio: numerator / denominator; report as a unitless number, preserving sign where applicable.
+
+Do not take absolute values to handle negative bases; retain signed denominators. If CAGR or a ratio is undefined because the base is nonpositive, report undefined rather than changing signs. Follow learned examples for percent, percentage-point, annualization, and directional by-how-much conventions.
