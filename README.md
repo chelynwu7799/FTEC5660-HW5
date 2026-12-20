@@ -108,4 +108,42 @@ questions and the desks' answers were written for this course.
 
 ## Homework 5 solution
 
-(Write your report here: see the handout.)
+### Loop figure and description
+
+```mermaid
+flowchart LR
+    A[INITIAL_INSTRUCTIONS] --&gt; B[score on learn.json]
+    B --&gt; C[balanced mistakes by question kind]
+    C --&gt; D[optimizer llm_creative rewrites instructions]
+    D --&gt; E[score candidate on check.json]
+    E --&gt; F{candidate_check &gt; best_check + 0.75?}
+    F -- yes --&gt; G[keep candidate as best]
+    F -- no --&gt; H[reject candidate]
+    G --&gt; I[rescore learn.json with best]
+    H --&gt; I
+    I --&gt; J{rounds left and not stale twice?}
+    J -- yes --&gt; C
+    J -- no --&gt; K[return best instructions]
+```
+
+My loop is hill climbing with a small keep margin. It starts from neutral instructions, scores them on `learn.json` and `check.json`, then each round shows the optimizer up to ten wrong rows balanced across the six question kinds (`change`, `growth`, `share`, `by how much`, `average`, `ratio`). The optimizer prompt asks for general formulas and sign/unit conventions, explicitly forbids company-specific memorization and early rounding, and caps the rewrite at about 220 words. A candidate is kept only when its full `check.json` score beats the incumbent by more than 0.75 percentage points; otherwise it is rejected. The loop stops after at most five rounds, after two consecutive rejected rounds, or before the shared call counter gets close to the 1,500-call cap. For answering, `answer()` first asks the analyst for a JSON formula and evaluates it with `calc()`; if the formula is missing or invalid, it falls back to a direct JSON numeric answer. This keeps long arithmetic exact while still allowing the learned instructions to choose the desk's convention.
+
+### Scores
+
+![Check score per round](check_score.png)
+
+| Run item | Score |
+| --- | ---: |
+| initial `learn.json` | 40.0% |
+| initial `check.json` | 36.0% |
+| round 1 candidate `check.json` | 90.0%, kept |
+| round 2 candidate `check.json` | 100.0%, kept |
+| final `test.json` | **100/100 = 100.0%** |
+
+The run used 542 model calls in `improve()` (428,444 input tokens and 72,860 output tokens), below the 1,500-call limit.
+
+### What the loop learned
+
+The final instructions are in `best_instructions.txt`. On the public Harbour desk the loop learned that `change` and multi-year `growth` are reported as percentages, with `growth` treated as CAGR over the year intervals; `share` means part/base times 100, while a change in share is a percentage-point difference; `by how much` is a positive magnitude in the direction named by the question, not a signed delta; `average` is the arithmetic mean; and `ratio` is a unitless decimal rather than a percentage. One rule is still slightly risky: the learned edge-case rule says to report CAGR or a ratio as undefined when the base is nonpositive rather than changing signs. That convention worked on this desk, but a different desk may define those edge cases differently, so the loop has to relearn them from the private desk's `learn.json` rather than trusting this wording.
+
+There is no remaining wrong row in `results.csv` on the public test set. The closest remaining weakness is therefore not a visible test error but a robustness risk: several ratio/share rows passed only because they were within the 0.01 absolute tolerance (for example T010, T035, T076, T032). If a row label is ambiguous or appears mainly in the notes, formula-first answering can still pick the wrong row; the loop reduces that risk by making the optimizer state row/year identification rules, but it does not eliminate it.
